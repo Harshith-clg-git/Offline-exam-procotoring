@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# Datasets & training outputs (large / local only)
+datasets_raw/
+datasets_merged/
+datasets_prepared/
+Exam Cheating Detection.v1i.yolov8/
+Exam Proctoring.v1i.yolov8/
+laptop and phone detection.v1i.yolov8/
+Cheating Scenario Dataset in Online Exam/
+runs/
+
+# Pretrained stock weights (auto-downloaded by Ultralytics) & archives
+*.pt
+!models/cheating_detector_best.pt
+!models/phone_detector_best.pt
+*.zip
+
+# Test videos, annotated outputs & temporary reports
+*.mp4
+*.avi
+*.mkv
+*.jpg
+*.jpeg
+*.png
+*.json
+.pytest_cache/
