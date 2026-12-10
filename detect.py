@@ -90,8 +90,8 @@ class TrackMemory:
     last_item_label: str = ""
     last_item_conf: float = 0.0
     last_item_bbox: Optional[Tuple[int, int, int, int]] = None
-    book_start: Optional[float] = None
-    book_last_seen: float = -10.0
+    book_acc: float = 0.0
+    book_last_eval: Optional[float] = None
     last_book_time: float = -10.0
     last_book_conf: float = 0.0
     last_book_bbox: Optional[Tuple[int, int, int, int]] = None
@@ -163,8 +163,8 @@ CLASS_CONF_FLOORS: Dict[str, float] = {
     "smartwatch": 0.65,
     "using_earphone": 0.66,
     "earphone": 0.58,
-    "using_document": 0.62,
-    "document": 0.55,
+    "using_document": 0.54,
+    "document": 0.46,
     "using_phone": 0.45,       # high precision (91%) + temporal filter
     "phone": 0.44,             # high precision (86%) + COCO fusion
     "exchanging": 0.52,        # high precision (89%)
@@ -181,8 +181,8 @@ class HybridProctorEngine:
         object_model_path: str = "models/phone_detector_best.pt",
         book_model_path: str = "yolo11s.pt",
         enable_book: bool = True,
-        book_conf: float = 0.42,
-        book_duration_sec: float = 1.5,
+        book_conf: float = 0.28,
+        book_duration_sec: float = 1.0,
         conf_thresh: float = 0.50,
         yaw_thresh_deg: float = 23.0,
         turn_duration_sec: float = 1.2,
@@ -370,7 +370,8 @@ class HybridProctorEngine:
                     bbox = tuple(int(v) for v in xyxy[i])
 
                     if cname == "allowed_item":
-                        allowed_boxes.append(bbox)
+                        if conf >= 0.72:
+                            allowed_boxes.append(bbox)
                         continue
 
                     eff_thresh = self._effective_threshold(cname)
@@ -422,11 +423,17 @@ class HybridProctorEngine:
                     if not any(compute_iou(bx, pb[:4]) >= 0.35 for pb in item_boxes):
                         item_boxes.append((*bx, bconf, "PHONE"))
 
-        # 2b. Strided COCO Book Backup (every 3rd processed frame; suppressed on permitted answer sheets)
+        # 2b. Strided COCO Book Backup (every 2nd processed frame at 480px; suppressed on confident answer sheets)
         if self.book_model is not None:
-            if not is_video or self.frame_counter % 3 == 1:
+            if not is_video or self.frame_counter % 2 == 1:
                 b_res = self.book_model(
-                    vis, conf=self.book_conf, classes=self.book_class_ids, device=self.device, half=self.use_half, verbose=False
+                    vis,
+                    conf=self.book_conf,
+                    classes=self.book_class_ids,
+                    imgsz=480,
+                    device=self.device,
+                    half=self.use_half,
+                    verbose=False,
                 )[0]
                 fresh_books: List[Tuple[int, int, int, int, float]] = []
                 if b_res.boxes is not None and len(b_res.boxes) > 0:
@@ -435,7 +442,7 @@ class HybridProctorEngine:
                         bconf = float(b.conf[0])
                         if not self._valid_book_box(bx, w, h):
                             continue
-                        if any(compute_iou(bx, ab) >= 0.30 for ab in allowed_boxes):
+                        if any(compute_iou(bx, ab) >= 0.35 for ab in allowed_boxes):
                             continue
                         if any(compute_iou(bx, pb[:4]) >= 0.35 for pb in item_boxes):
                             continue
@@ -666,24 +673,27 @@ class HybridProctorEngine:
                 cand["conf"] = max(cand["conf"], uconf)
                 confirmed_items_to_draw.append((ux1, uy1, ux2, uy2, uconf, ulbl, True))
 
-            # Sustained book confirmation per tracked student (suppresses transient open exam papers)
+            # Leaky sustained book accumulator per tracked student (handles motion blur without wiping progress)
             best_bk = cand_best_book.get(idx)
             book_confirmed = False
             use_bk: Optional[Tuple[int, int, int, int, float]] = None
             if is_video:
+                dt_bk = (
+                    min(0.5, max(0.0, timestamp_sec - trk.book_last_eval))
+                    if trk.book_last_eval is not None
+                    else 0.0
+                )
+                trk.book_last_eval = timestamp_sec
                 if best_bk is not None:
-                    if trk.book_start is None:
-                        trk.book_start = timestamp_sec
-                    trk.book_last_seen = timestamp_sec
-                    if (timestamp_sec - trk.book_start) >= self.book_duration_sec:
+                    trk.book_acc = min(2.0 * self.book_duration_sec, trk.book_acc + dt_bk)
+                    trk.last_book_conf = best_bk[4]
+                    trk.last_book_bbox = best_bk[:4]
+                    if trk.book_acc >= self.book_duration_sec:
                         book_confirmed = True
                         use_bk = best_bk
                         trk.last_book_time = timestamp_sec
-                        trk.last_book_conf = best_bk[4]
-                        trk.last_book_bbox = best_bk[:4]
                 else:
-                    if trk.book_start is not None and (timestamp_sec - trk.book_last_seen) > 0.50:
-                        trk.book_start = None
+                    trk.book_acc = max(0.0, trk.book_acc - 0.5 * dt_bk)
                     if (timestamp_sec - trk.last_book_time) <= 0.50 and trk.last_book_bbox is not None:
                         book_confirmed = True
                         use_bk = (*trk.last_book_bbox, trk.last_book_conf)
@@ -811,8 +821,8 @@ def run_inference(
     phone_model_path: str = "models/phone_detector_best.pt",
     book_model_path: str = "yolo11s.pt",
     enable_book: bool = True,
-    book_conf: float = 0.42,
-    book_duration_sec: float = 1.5,
+    book_conf: float = 0.28,
+    book_duration_sec: float = 1.0,
     conf_thresh: float = 0.50,
     save_output: bool = True,
     show_window: bool = False,
@@ -1017,8 +1027,8 @@ if __name__ == "__main__":
     parser.add_argument("--phone-model", default="models/phone_detector_best.pt", help="Path to phone detector weights")
     parser.add_argument("--book-model", default="yolo11s.pt", help="COCO YOLO weights used for book detection")
     parser.add_argument("--disable-book", action="store_true", help="Disable COCO book detection")
-    parser.add_argument("--book-conf", type=float, default=0.42, help="Confidence threshold for book detection")
-    parser.add_argument("--book-sec", type=float, default=1.5, help="Sustained seconds required before flagging a book")
+    parser.add_argument("--book-conf", type=float, default=0.28, help="Confidence threshold for book detection")
+    parser.add_argument("--book-sec", type=float, default=1.0, help="Sustained seconds required before flagging a book")
     parser.add_argument("--conf", type=float, default=0.50, help="Confidence threshold")
     parser.add_argument("--output", default=None, help="Output video/image path (optional for webcam)")
     parser.add_argument("--show", action="store_true", help="Show live preview window")
