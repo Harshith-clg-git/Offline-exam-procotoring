@@ -90,6 +90,11 @@ class TrackMemory:
     last_item_label: str = ""
     last_item_conf: float = 0.0
     last_item_bbox: Optional[Tuple[int, int, int, int]] = None
+    book_start: Optional[float] = None
+    book_last_seen: float = -10.0
+    last_book_time: float = -10.0
+    last_book_conf: float = 0.0
+    last_book_bbox: Optional[Tuple[int, int, int, int]] = None
 
 
 @dataclass
@@ -174,6 +179,10 @@ class HybridProctorEngine:
         custom_model_path: str = "models/cheating_detector_best.pt",
         pose_model_path: str = "yolov8n-pose.pt",
         object_model_path: str = "models/phone_detector_best.pt",
+        book_model_path: str = "yolo11s.pt",
+        enable_book: bool = True,
+        book_conf: float = 0.42,
+        book_duration_sec: float = 1.5,
         conf_thresh: float = 0.50,
         yaw_thresh_deg: float = 23.0,
         turn_duration_sec: float = 1.2,
@@ -182,6 +191,9 @@ class HybridProctorEngine:
         self.conf_thresh = conf_thresh
         self.yaw_thresh = yaw_thresh_deg
         self.turn_duration_sec = turn_duration_sec
+        self.enable_book = enable_book
+        self.book_conf = book_conf
+        self.book_duration_sec = book_duration_sec
         self.mode = mode
         self.device = "0" if torch.cuda.is_available() else "cpu"
         self.use_half = self.device != "cpu"
@@ -193,17 +205,27 @@ class HybridProctorEngine:
         self.pose_model: Optional[YOLO] = None
         self.obj_model: Optional[YOLO] = None
         self.obj_phone_classes: Optional[List[int]] = None
+        self.book_model: Optional[YOLO] = None
+        self.book_class_ids: List[int] = [73]
         if mode == "hybrid":
-            if Path(pose_model_path).exists():
-                self.pose_model = YOLO(pose_model_path)
-            resolved_obj = Path(object_model_path)
-            if not resolved_obj.exists():
-                for fallback in ("yolo11s.pt", "yolov8n.pt"):
-                    if Path(fallback).exists():
-                        resolved_obj = Path(fallback)
-                        break
-            if resolved_obj.exists():
-                self.obj_model = YOLO(str(resolved_obj))
+            def _load_yolo_safe(spec: str, hub_fallbacks: Tuple[str, ...] = ()) -> Optional[YOLO]:
+                candidates_to_try = [spec]
+                if not Path(spec).exists():
+                    for fb in hub_fallbacks:
+                        if fb not in candidates_to_try:
+                            candidates_to_try.append(fb)
+                for cand in candidates_to_try:
+                    # Allow Ultralytics hub auto-download for bare stock filenames (e.g. 'yolo11s.pt')
+                    if Path(cand).exists() or (os.sep not in cand and "/" not in cand):
+                        try:
+                            return YOLO(cand)
+                        except Exception:
+                            continue
+                return None
+
+            self.pose_model = _load_yolo_safe(pose_model_path)
+            self.obj_model = _load_yolo_safe(object_model_path, ("yolo11s.pt", "yolov8n.pt"))
+            if self.obj_model is not None:
                 names_map = getattr(self.obj_model, "names", {}) or {}
                 matched_ids = [
                     int(cid) for cid, cname in names_map.items()
@@ -211,24 +233,80 @@ class HybridProctorEngine:
                 ]
                 self.obj_phone_classes = matched_ids if matched_ids else ([0] if len(names_map) == 1 else [67])
 
+            if enable_book:
+                # Reuse obj_model if it already exposes COCO 'book' (class 73) to avoid duplicate GPU memory
+                obj_names = getattr(self.obj_model, "names", {}) if self.obj_model is not None else {}
+                obj_book_ids = [int(cid) for cid, cname in (obj_names or {}).items() if str(cname).lower() == "book"]
+                if obj_book_ids:
+                    self.book_model = self.obj_model
+                    self.book_class_ids = obj_book_ids
+                else:
+                    self.book_model = _load_yolo_safe(book_model_path, ("yolo11s.pt", "yolov8s.pt", "yolov8n.pt"))
+                    if self.book_model is not None:
+                        bnames = getattr(self.book_model, "names", {}) or {}
+                        bids = [int(cid) for cid, cname in bnames.items() if str(cname).lower() == "book"]
+                        self.book_class_ids = bids if bids else [73]
+
         self.tracker = FastIoUTracker(iou_thresh=0.28, max_age_sec=1.5)
         self.frame_counter = 0
         self.active_events: Dict[Tuple[int, str], ReviewEvent] = {}
         self.completed_events: List[ReviewEvent] = []
         self.unassoc_item_history: deque = deque(maxlen=24)
+        self.last_strided_books: List[Tuple[int, int, int, int, float]] = []
+        self.last_strided_book_time: float = -10.0
+        self.unassoc_book_tracks: List[dict] = []
 
     @staticmethod
-    def _valid_phone_box(bbox: Tuple[int, int, int, int], frame_w: int, frame_h: int) -> bool:
-        """Filter impossible COCO phone boxes (e.g. giant laptops/desks or tiny pixel noise)."""
+    def _valid_box_geometry(
+        bbox: Tuple[int, int, int, int],
+        frame_w: int,
+        frame_h: int,
+        min_side: int,
+        max_area_ratio: float,
+        max_aspect: float,
+    ) -> bool:
+        """Filter impossible object boxes (e.g. desk-sized false boxes or tiny pixel noise)."""
         bw = max(1, bbox[2] - bbox[0])
         bh = max(1, bbox[3] - bbox[1])
-        if bw < 12 or bh < 12:
+        if bw < min_side or bh < min_side:
             return False
         area_ratio = (bw * bh) / max(1, frame_w * frame_h)
-        if area_ratio > 0.28:
+        if area_ratio > max_area_ratio:
             return False
         aspect = max(bw / bh, bh / bw)
-        return aspect <= 4.5
+        return aspect <= max_aspect
+
+    @classmethod
+    def _valid_phone_box(cls, bbox: Tuple[int, int, int, int], frame_w: int, frame_h: int) -> bool:
+        return cls._valid_box_geometry(bbox, frame_w, frame_h, min_side=12, max_area_ratio=0.28, max_aspect=4.5)
+
+    @classmethod
+    def _valid_book_box(cls, bbox: Tuple[int, int, int, int], frame_w: int, frame_h: int) -> bool:
+        return cls._valid_box_geometry(bbox, frame_w, frame_h, min_side=20, max_area_ratio=0.35, max_aspect=5.0)
+
+    @staticmethod
+    def _associate_to_student(box: Tuple[int, int, int, int], candidates: List[dict]) -> Optional[int]:
+        """Return index of nearest overlapping/wrist-adjacent student candidate, if any."""
+        px1, py1, px2, py2 = box
+        pcx, pcy = (px1 + px2) / 2.0, (py1 + py2) / 2.0
+        best_idx: Optional[int] = None
+        best_dist = 1e9
+        for idx, cand in enumerate(candidates):
+            x1, y1, x2, y2 = cand["bbox"]
+            pad_x = max(35, int(0.15 * (x2 - x1)))
+            pad_bot = max(70, int(0.20 * (y2 - y1)))
+            in_box = (x1 - pad_x) <= pcx <= (x2 + pad_x) and (y1 - 25) <= pcy <= (y2 + pad_bot)
+            near_wrist = any(
+                abs(pcx - wx) <= 85 and abs(pcy - wy) <= 85
+                for wx, wy in cand.get("wrists", [])
+            )
+            if in_box or near_wrist:
+                cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                dist = ((pcx - cx) ** 2 + (pcy - cy) ** 2) ** 0.5
+                if dist < best_dist:
+                    best_dist = dist
+                    best_idx = idx
+        return best_idx
 
     def _effective_threshold(self, cname: str) -> float:
         floor = CLASS_CONF_FLOORS.get(cname, self.conf_thresh)
@@ -270,6 +348,8 @@ class HybridProctorEngine:
 
         candidates: List[dict] = []
         item_boxes: List[Tuple[int, int, int, int, float, str]] = []
+        book_boxes: List[Tuple[int, int, int, int, float]] = []
+        allowed_boxes: List[Tuple[int, int, int, int]] = []
         weak_phone_cands: List[Tuple[Tuple[int, int, int, int], float, str]] = []
 
         # 1. Custom YOLO Cheating Detector (FP16 on GPU, raw inference without redundant tracker)
@@ -290,6 +370,7 @@ class HybridProctorEngine:
                     bbox = tuple(int(v) for v in xyxy[i])
 
                     if cname == "allowed_item":
+                        allowed_boxes.append(bbox)
                         continue
 
                     eff_thresh = self._effective_threshold(cname)
@@ -340,6 +421,30 @@ class HybridProctorEngine:
                         continue
                     if not any(compute_iou(bx, pb[:4]) >= 0.35 for pb in item_boxes):
                         item_boxes.append((*bx, bconf, "PHONE"))
+
+        # 2b. Strided COCO Book Backup (every 3rd processed frame; suppressed on permitted answer sheets)
+        if self.book_model is not None:
+            if not is_video or self.frame_counter % 3 == 1:
+                b_res = self.book_model(
+                    vis, conf=self.book_conf, classes=self.book_class_ids, device=self.device, half=self.use_half, verbose=False
+                )[0]
+                fresh_books: List[Tuple[int, int, int, int, float]] = []
+                if b_res.boxes is not None and len(b_res.boxes) > 0:
+                    for b in b_res.boxes:
+                        bx = tuple(int(v) for v in b.xyxy[0].cpu().numpy())
+                        bconf = float(b.conf[0])
+                        if not self._valid_book_box(bx, w, h):
+                            continue
+                        if any(compute_iou(bx, ab) >= 0.30 for ab in allowed_boxes):
+                            continue
+                        if any(compute_iou(bx, pb[:4]) >= 0.35 for pb in item_boxes):
+                            continue
+                        fresh_books.append((*bx, bconf))
+                self.last_strided_books = fresh_books
+                self.last_strided_book_time = timestamp_sec
+                book_boxes = fresh_books
+            elif (timestamp_sec - self.last_strided_book_time) <= 0.55:
+                book_boxes = list(self.last_strided_books)
 
         # 3. Pose & Head-Yaw Estimation + Wrist Keypoints (FP16 on GPU)
         pose_entries: List[Tuple[Tuple[int, int, int, int], float, Optional[float], List[Tuple[int, int]]]] = []
@@ -506,36 +611,30 @@ class HybridProctorEngine:
                 cand["reason"] = "NORMAL"
                 cand["conf"] = cand["raw_conf"]
 
-        # 5. Associate prohibited items with nearest student (wrist-aware + temporal confirmation & hysteresis)
+        # 5. Associate prohibited items & books with nearest student (wrist-aware + temporal/duration gating)
         cand_best_item: Dict[int, Tuple[int, int, int, int, float, str]] = {}
         unassociated_items: List[Tuple[int, int, int, int, float, str]] = []
-        confirmed_items_to_draw: List[Tuple[int, int, int, int, float, str, bool]] = []  # (..., already_counted_on_student)
+        cand_best_book: Dict[int, Tuple[int, int, int, int, float]] = {}
+        unassociated_books: List[Tuple[int, int, int, int, float]] = []
+        confirmed_items_to_draw: List[Tuple[int, int, int, int, float, str, bool]] = []
 
         for px1, py1, px2, py2, pconf, p_lbl in item_boxes:
-            pcx, pcy = (px1 + px2) / 2.0, (py1 + py2) / 2.0
-            best_idx: Optional[int] = None
-            best_dist = 1e9
-            for idx, cand in enumerate(candidates):
-                x1, y1, x2, y2 = cand["bbox"]
-                pad_x = max(35, int(0.15 * (x2 - x1)))
-                pad_bot = max(70, int(0.20 * (y2 - y1)))
-                in_box = (x1 - pad_x) <= pcx <= (x2 + pad_x) and (y1 - 25) <= pcy <= (y2 + pad_bot)
-                near_wrist = any(
-                    abs(pcx - wx) <= 85 and abs(pcy - wy) <= 85
-                    for wx, wy in cand.get("wrists", [])
-                )
-                if in_box or near_wrist:
-                    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-                    dist = ((pcx - cx) ** 2 + (pcy - cy) ** 2) ** 0.5
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_idx = idx
+            best_idx = self._associate_to_student((px1, py1, px2, py2), candidates)
             if best_idx is not None:
                 prev = cand_best_item.get(best_idx)
                 if prev is None or pconf > prev[4]:
                     cand_best_item[best_idx] = (px1, py1, px2, py2, pconf, p_lbl)
             else:
                 unassociated_items.append((px1, py1, px2, py2, pconf, p_lbl))
+
+        for bx1, by1, bx2, by2, bconf in book_boxes:
+            best_idx = self._associate_to_student((bx1, by1, bx2, by2), candidates)
+            if best_idx is not None:
+                prev_b = cand_best_book.get(best_idx)
+                if prev_b is None or bconf > prev_b[4]:
+                    cand_best_book[best_idx] = (bx1, by1, bx2, by2, bconf)
+            else:
+                unassociated_books.append((bx1, by1, bx2, by2, bconf))
 
         for idx, (cand, trk) in enumerate(zip(candidates, tracks)):
             best_it = cand_best_item.get(idx)
@@ -567,6 +666,39 @@ class HybridProctorEngine:
                 cand["conf"] = max(cand["conf"], uconf)
                 confirmed_items_to_draw.append((ux1, uy1, ux2, uy2, uconf, ulbl, True))
 
+            # Sustained book confirmation per tracked student (suppresses transient open exam papers)
+            best_bk = cand_best_book.get(idx)
+            book_confirmed = False
+            use_bk: Optional[Tuple[int, int, int, int, float]] = None
+            if is_video:
+                if best_bk is not None:
+                    if trk.book_start is None:
+                        trk.book_start = timestamp_sec
+                    trk.book_last_seen = timestamp_sec
+                    if (timestamp_sec - trk.book_start) >= self.book_duration_sec:
+                        book_confirmed = True
+                        use_bk = best_bk
+                        trk.last_book_time = timestamp_sec
+                        trk.last_book_conf = best_bk[4]
+                        trk.last_book_bbox = best_bk[:4]
+                else:
+                    if trk.book_start is not None and (timestamp_sec - trk.book_last_seen) > 0.50:
+                        trk.book_start = None
+                    if (timestamp_sec - trk.last_book_time) <= 0.50 and trk.last_book_bbox is not None:
+                        book_confirmed = True
+                        use_bk = (*trk.last_book_bbox, trk.last_book_conf)
+            elif best_bk is not None:
+                book_confirmed = True
+                use_bk = best_bk
+
+            if book_confirmed and use_bk is not None:
+                bx1, by1, bx2, by2, bconf = use_bk
+                if not item_confirmed:
+                    cand["is_flagged"] = True
+                    cand["reason"] = "BOOK DETECTED"
+                    cand["conf"] = max(cand["conf"], bconf)
+                confirmed_items_to_draw.append((bx1, by1, bx2, by2, bconf, "BOOK", True))
+
         # Temporal filter for standalone/unassociated desk or corner items
         for px1, py1, px2, py2, pconf, p_lbl in unassociated_items:
             if is_video:
@@ -580,6 +712,33 @@ class HybridProctorEngine:
                     confirmed_items_to_draw.append((px1, py1, px2, py2, pconf, p_lbl, False))
             else:
                 confirmed_items_to_draw.append((px1, py1, px2, py2, pconf, p_lbl, False))
+
+        # Sustained duration filter for standalone/unassociated desk books
+        if is_video:
+            self.unassoc_book_tracks = [
+                bt for bt in self.unassoc_book_tracks
+                if (timestamp_sec - bt["last_seen"]) <= 0.60
+            ]
+        for bx1, by1, bx2, by2, bconf in unassociated_books:
+            if is_video:
+                bbx = (bx1, by1, bx2, by2)
+                matched_bt = None
+                for bt in self.unassoc_book_tracks:
+                    if compute_iou(bbx, bt["bbox"]) >= 0.25:
+                        matched_bt = bt
+                        break
+                if matched_bt is not None:
+                    matched_bt["bbox"] = bbx
+                    matched_bt["last_seen"] = timestamp_sec
+                    matched_bt["conf"] = max(matched_bt["conf"], bconf)
+                    if (timestamp_sec - matched_bt["start"]) >= self.book_duration_sec:
+                        confirmed_items_to_draw.append((bx1, by1, bx2, by2, bconf, "BOOK", False))
+                else:
+                    self.unassoc_book_tracks.append({
+                        "bbox": bbx, "start": timestamp_sec, "last_seen": timestamp_sec, "conf": bconf
+                    })
+            else:
+                confirmed_items_to_draw.append((bx1, by1, bx2, by2, bconf, "BOOK", False))
 
         # 6. Render clean visual boxes & record events
         flagged_reasons: List[str] = []
@@ -650,6 +809,10 @@ def run_inference(
     source: str,
     model_path: str = "models/cheating_detector_best.pt",
     phone_model_path: str = "models/phone_detector_best.pt",
+    book_model_path: str = "yolo11s.pt",
+    enable_book: bool = True,
+    book_conf: float = 0.42,
+    book_duration_sec: float = 1.5,
     conf_thresh: float = 0.50,
     save_output: bool = True,
     show_window: bool = False,
@@ -685,6 +848,10 @@ def run_inference(
     engine = HybridProctorEngine(
         custom_model_path=model_path,
         object_model_path=phone_model_path,
+        book_model_path=book_model_path,
+        enable_book=enable_book,
+        book_conf=book_conf,
+        book_duration_sec=book_duration_sec,
         conf_thresh=conf_thresh,
         mode=mode,
     )
@@ -848,6 +1015,10 @@ if __name__ == "__main__":
     parser.add_argument("--webcam", action="store_true", help="Shortcut for --source 0 (live webcam)")
     parser.add_argument("--model", default="models/cheating_detector_best.pt", help="Path to custom YOLO weights")
     parser.add_argument("--phone-model", default="models/phone_detector_best.pt", help="Path to phone detector weights")
+    parser.add_argument("--book-model", default="yolo11s.pt", help="COCO YOLO weights used for book detection")
+    parser.add_argument("--disable-book", action="store_true", help="Disable COCO book detection")
+    parser.add_argument("--book-conf", type=float, default=0.42, help="Confidence threshold for book detection")
+    parser.add_argument("--book-sec", type=float, default=1.5, help="Sustained seconds required before flagging a book")
     parser.add_argument("--conf", type=float, default=0.50, help="Confidence threshold")
     parser.add_argument("--output", default=None, help="Output video/image path (optional for webcam)")
     parser.add_argument("--show", action="store_true", help="Show live preview window")
@@ -864,6 +1035,10 @@ if __name__ == "__main__":
         source=src,
         model_path=args.model,
         phone_model_path=args.phone_model,
+        book_model_path=args.book_model,
+        enable_book=not args.disable_book,
+        book_conf=args.book_conf,
+        book_duration_sec=args.book_sec,
         conf_thresh=args.conf,
         save_output=not args.no_save,
         show_window=args.show,

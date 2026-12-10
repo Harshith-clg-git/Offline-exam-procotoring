@@ -8,6 +8,7 @@ A hybrid computer-vision exam proctoring detector supporting **live webcam feeds
 
 - **Custom 11-Class Exam Behavior Model (`models/cheating_detector_best.pt`):** Fine-tuned `YOLO11s` model detecting cheating behaviors and prohibited items (`phone`, `using_phone`, `document`, `using_document`, `earphone`, `using_earphone`, `smartwatch`, `using_smartwatch`, `exchanging`, `normal_action`, `allowed_item`).
 - **Dedicated Webcam & Exam Phone Detector (`models/phone_detector_best.pt`):** Specialized `YOLO11s` 1-class `phone` detector trained on front-facing webcam holds and classroom exam phones + hard negatives, boosting unseen webcam phone recall from `29.5%` to `79.5%` while keeping `93.9%` classroom accuracy.
+- **Sustained Book Detection (`yolo11s.pt` COCO class `73`):** Strided COCO `book` pass with answer-sheet (`allowed_item`) suppression and a configurable sustained presence timer (`--book-sec 1.5`, `--book-conf 0.42`, or `--disable-book`) to avoid false alarms from brief paper movement.
 - **Pose & Head-Yaw Estimation (`yolov8n-pose.pt`):** Geometric nose/eye/ear head-yaw tracking with EMA smoothing, sustained turn duration filtering, and wrist-ROI zoomed phone checks.
 - **Temporal Confirmation & Hysteresis Smoothing:** Lightweight IoU tracking (`FastIoUTracker`) with multi-frame confirmation and hold timers to eliminate single-frame false flashes.
 - **Multi-Device Ready:** Uses CUDA FP16 when an NVIDIA GPU is present, falls back cleanly to CPU, and auto-recovers on Windows webcams using DirectShow (`CAP_DSHOW`) if MSMF stalls.
@@ -38,7 +39,7 @@ pip install -r requirements.txt
 > ```bash
 > pip install --upgrade torch torchvision --index-url https://download.pytorch.org/whl/cu126
 > ```
-> On first run, Ultralytics will automatically download `yolov8n-pose.pt`.
+> On first run, Ultralytics will automatically download `yolov8n-pose.pt` and `yolo11s.pt` if not already cached.
 
 ---
 
